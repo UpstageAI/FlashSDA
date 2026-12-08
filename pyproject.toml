@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flash_sda"
+version = "0.1.0"
+description = "FlashSDA: fused Blackwell kernels for Solar Delta Attention"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.8",
+    "triton>=3.0",
+    "tilelang==0.1.11",
+    "apache-tvm-ffi==0.1.11",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["flash_sda*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
