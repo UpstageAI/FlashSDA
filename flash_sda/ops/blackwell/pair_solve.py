@@ -38,6 +38,7 @@ LOG2E = 1.442695
 @tilelang.jit(
     pass_configs={
         tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+        tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
     },
 )
 def tilelang_pair_solve_sda(
@@ -54,6 +55,66 @@ def tilelang_pair_solve_sda(
     is_varlen,
     beta_dtype=None,
 ):
+    inverse_source = r"""
+#include <cuda_runtime.h>
+__device__ __forceinline__ int sda_inverse16(float* diag, float* off) {
+    // Requires 256 threads per block: each group of 128 writes one
+    // off-diagonal tile. Each 16x16 tile has one padding row.
+    constexpr int TILE_STRIDE = 17 * 16;
+    const int tid = threadIdx.x;
+    const int col = tid & 15;
+    if (tid < 64) {
+        const int block = tid >> 4;
+        float inv[16];
+        #pragma unroll
+        for (int r = 0; r < 16; ++r)
+            inv[r] = diag[block * TILE_STRIDE + r * 16 + col];
+        #pragma unroll
+        for (int r = 1; r < 16; ++r) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < r; ++k) {
+                const float coefficient = __shfl_sync(0xffffffff, inv[r], k, 16);
+                sum = __fmaf_rn(-inv[k], coefficient, sum);
+            }
+            if (col < r) inv[r] = sum;
+        }
+        #pragma unroll
+        for (int r = 0; r < 16; ++r)
+            diag[block * TILE_STRIDE + r * 16 + col] = inv[r];
+    }
+    // Publish the four independent diagonal inverses to all eight warps.
+    __syncthreads();
+    const int pair = tid >> 7;
+    const int row = ((tid >> 5) & 3) * 4 + ((tid >> 4) & 1);
+    const float d0 = diag[(pair * 2 + 1) * TILE_STRIDE + row * 16 + col];
+    const float d1 = diag[(pair * 2 + 1) * TILE_STRIDE + (row + 2) * 16 + col];
+    float column[16];
+    #pragma unroll
+    for (int k = 0; k < 16; ++k)
+        column[k] = off[pair * TILE_STRIDE + k * 16 + col];
+    float x0 = 0.0f, x1 = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        x0 = __fmaf_rn(__shfl_sync(0xffffffff, d0, k, 16), column[k], x0);
+        x1 = __fmaf_rn(__shfl_sync(0xffffffff, d1, k, 16), column[k], x1);
+    }
+    #pragma unroll
+    for (int k = 0; k < 16; ++k)
+        column[k] = diag[pair * 2 * TILE_STRIDE + k * 16 + col];
+    float y0 = 0.0f, y1 = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        y0 = __fmaf_rn(__shfl_sync(0xffffffff, x0, k, 16), column[k], y0);
+        y1 = __fmaf_rn(__shfl_sync(0xffffffff, x1, k, 16), column[k], y1);
+    }
+    // Every input off-diagonal element has been captured before overwriting it.
+    __syncthreads();
+    off[pair * TILE_STRIDE + row * 16 + col] = y0;
+    off[pair * TILE_STRIDE + (row + 2) * 16 + col] = y1;
+    return 0;
+}
+"""
     beta_dtype = qkva_dtype if beta_dtype is None else beta_dtype
     data_batch_size = T.dynamic("data_batch_size")
     real_batch_size = T.dynamic("real_batch_size")
@@ -84,6 +145,8 @@ def tilelang_pair_solve_sda(
         a,
         p,
     ):
+        T.import_source(inverse_source)
+        T.annotate_min_blocks_per_sm(3)
         left = seq_start_idx + chunk_idx * block_S
         right = left + block_S
 
@@ -95,7 +158,8 @@ def tilelang_pair_solve_sda(
         # global loads.
         qs = T.alloc_shared((G, block_S, GW), dtype=qkva_dtype)
         ks = T.alloc_shared((G, block_S, GW), dtype=qkva_dtype)
-        g_shared = T.alloc_shared((block_S, G), dtype=accum_dtype, scope="shared")
+        # Each group reads consecutive tokens when computing pairwise decay.
+        g_shared = T.alloc_shared((G, block_S), dtype=accum_dtype, scope="shared")
         beta_row = T.alloc_shared((block_S,), dtype=accum_dtype, scope="shared")
 
         a64_fragment = T.alloc_fragment((block_S, block_S), dtype=accum_dtype)
@@ -106,12 +170,8 @@ def tilelang_pair_solve_sda(
         partp_fragment = T.alloc_fragment((block_S, block_S), dtype=accum_dtype)
         gam_local = T.alloc_local((1,), dtype=accum_dtype)
 
-        a16i_row = T.alloc_fragment((4, 16), dtype=accum_dtype)
-        a16i_sum = T.alloc_fragment((4, 16), dtype=accum_dtype)
-
         a16i_shared = T.alloc_shared((4, 17, 16), dtype=accum_dtype)
         a16o_shared = T.alloc_shared((2, 17, 16), dtype=accum_dtype)
-        a16o_fragment = T.alloc_fragment((2, 16, 16), dtype=accum_dtype)
 
         a32i_fragment = T.alloc_fragment((2, 32, 32), dtype=accum_dtype)
         a32i0_shared = T.alloc_shared((32, 32), dtype=accum_dtype)
@@ -131,10 +191,18 @@ def tilelang_pair_solve_sda(
         # Load Q / K group-major (beta folds post-gemm as a row scale).
         # Zero-padded past the doc end.
         if right <= seq_end_idx:
-            for j_s, j_k in T.Parallel(block_S, DK):
-                qs[j_k // GW, j_s, j_k % GW] = q[bb, left + j_s, bhg, j_k]
-            for j_s, j_k in T.Parallel(block_S, DK):
-                ks[j_k // GW, j_s, j_k % GW] = k[bb, left + j_s, bhg, j_k]
+            # Each copy follows one contiguous shared group, avoiding the
+            # 1024-element lane stride of token-major parallel staging.
+            for gi_load in T.unroll(G):
+                T.async_copy(
+                    q[bb, left:right, bhg, gi_load * GW:(gi_load + 1) * GW],
+                    qs[gi_load, :, :],
+                )
+                T.async_copy(
+                    k[bb, left:right, bhg, gi_load * GW:(gi_load + 1) * GW],
+                    ks[gi_load, :, :],
+                )
+            T.ptx_wait_group(0)
             for j_s in T.Parallel(block_S):
                 beta_row[j_s] = beta[bb, left + j_s, bh]
         else:
@@ -158,9 +226,9 @@ def tilelang_pair_solve_sda(
         # the pair differences stay finite -- their products are zero anyway)
         for j_s, j_g in T.Parallel(block_S, G):
             if left + j_s < seq_end_idx:
-                g_shared[j_s, j_g] = g[bb, left + j_s, bh, j_g]
+                g_shared[j_g, j_s] = g[bb, left + j_s, bh, j_g]
             else:
-                g_shared[j_s, j_g] = g[bb, seq_end_idx - 1, bh, j_g]
+                g_shared[j_g, j_s] = g[bb, seq_end_idx - 1, bh, j_g]
 
         T.sync_threads()
 
@@ -191,7 +259,7 @@ def tilelang_pair_solve_sda(
             for j_s, j_t in T.Parallel(block_S, block_S):
                 gam_local[0] = T.if_then_else(
                     j_s >= j_t,
-                    T.exp2((g_shared[j_s, gi] - g_shared[j_t, gi]) * LOG2E),
+                    T.exp2((g_shared[gi, j_s] - g_shared[gi, j_t]) * LOG2E),
                     0.0,
                 )
                 a64_fragment[j_s, j_t] += (
@@ -204,6 +272,8 @@ def tilelang_pair_solve_sda(
         # Store Pg = scale * p64 (reuse a64_shared as the staging buffer)
         for j_s, j_t in T.Parallel(block_S, block_S):
             a64_shared[j_s, j_t] = p64_fragment[j_s, j_t] * scale
+        # Publish Pg and retire all Q/K readers before their storage becomes inverse scratch.
+        T.sync_threads()
         if right <= seq_end_idx:
             T.copy(a64_shared, p[bb, left:right, bh, 0:block_S])
         else:
@@ -231,38 +301,14 @@ def tilelang_pair_solve_sda(
             elif (j_s // 16) == (j_t // 16):
                 a16i_shared[j_s // 16, j_s % 16, j_t % 16] = a64_fragment[j_s, j_t]
 
-        # Diagonal 4x16x16
-        T.clear(a16i_row)
-        for k_s in T.unroll(1, 16):
-            for j_s, k_t in T.Parallel(4, 16):
-                if k_t < k_s:
-                    a16i_row[j_s, k_t] = a16i_shared[j_s, k_s, k_t]
-            T.clear(a16i_sum)
-            for k_r in T.unroll(k_s):
-                for j_s, k_t in T.Parallel(4, 16):
-                    a16i_sum[j_s, k_t] -= (
-                        a16i_shared[j_s, k_r, k_t] * a16i_row[j_s, k_r]
-                    )
-            for j_s, k_t in T.Parallel(4, 16):
-                if k_t < k_s:
-                    a16i_shared[j_s, k_s, k_t] = a16i_sum[j_s, k_t]
-
-        # First level 2x16x16
-        T.clear(a16o_fragment)
-        for k_r in T.unroll(16):
-            for j_s, k_s, k_t in T.Parallel(2, 16, 16):
-                a16o_fragment[j_s, k_s, k_t] += (
-                    a16i_shared[j_s * 2 + 1, k_s, k_r] * a16o_shared[j_s, k_r, k_t]
-                )
-        for j_s, k_s, k_t in T.Parallel(2, 16, 16):
-            a16o_shared[j_s, k_t, k_s] = a16o_fragment[j_s, k_s, k_t]
-        T.clear(a16o_fragment)
-        for k_r in T.unroll(16):
-            for j_s, k_s, k_t in T.Parallel(2, 16, 16):
-                a16o_fragment[j_s, k_s, k_t] += (
-                    a16o_shared[j_s, k_r, k_s] * a16i_shared[j_s * 2, k_r, k_t]
-                )
-        T.copy(a16o_fragment, a16o_shared[:, 0:16, 0:16])
+        # Both 16x16 levels retain FP32 values in registers and the scalar FMA order.
+        T.sync_threads()
+        T.evaluate(T.call_extern(
+            "int32", "sda_inverse16",
+            T.address_of(a16i_shared[0, 0, 0]),
+            T.address_of(a16o_shared[0, 0, 0]),
+        ))
+        T.sync_threads()
 
         # Second level 1x32x32
         for j_s, k_s, k_t in T.Parallel(2, 32, 32):
@@ -276,13 +322,19 @@ def tilelang_pair_solve_sda(
                 a32i_fragment[j_s, k_s, k_t] = a16i_shared[
                     j_s * 2 + k_s // 16, k_s % 16, k_t % 16
                 ]
+        # All diagonal/off-diagonal reads finish before aliased 32x32 stores.
+        T.sync_threads()
         for j_s, k_s, k_t in T.Parallel(2, 32, 32):
             if j_s == 0:
                 a32i0_shared[k_s, k_t] = a32i_fragment[j_s, k_s, k_t]
             else:
                 a32i1_shared[k_s, k_t] = a32i_fragment[j_s, k_s, k_t]
+        T.sync_threads()
         T.gemm(a32i1_shared, a32o_shared, a32o_fragment, clear_accum=True)
+        # Retire the old right operand before replacing it with the first product.
+        T.sync_threads()
         T.copy(a32o_fragment, a32o_shared)
+        T.sync_threads()
         T.gemm(a32o_shared, a32i0_shared, a32o_fragment, clear_accum=True)
 
         # Combine inversion output
@@ -295,6 +347,8 @@ def tilelang_pair_solve_sda(
         for k_s, k_t in T.Parallel(32, 32):
             a64_shared[k_s, 32 + k_t] = 0
 
+        # Three disjoint output regions need one publication barrier, not three.
+        T.sync_threads()
         # Save A (unmasked)
         if right <= seq_end_idx:
             T.copy(a64_shared, a[bb, left:right, bh, 0:block_S])

@@ -44,7 +44,7 @@ Any other head dimension, `G` or chunk size raises `ValueError`. So does passing
 
 - An NVIDIA GPU with compute capability 10.0 (SM100), for example B200. `import flash_sda` raises an error on a GPU with any other compute capability, including 10.3 (SM103), and on a machine without a GPU.
 - A CUDA toolkit with `nvcc`, which TileLang uses to compile the kernels. If `CUDA_HOME` or `CUDA_PATH` is set, TileLang uses that toolkit. Otherwise, it searches for `nvcc`, starting with `PATH`. We tested with CUDA 13.2.
-- `triton>=3.0`, `tilelang==0.1.11` and `apache-tvm-ffi==0.1.11` (installed as dependencies)
+- `triton>=3.3`, `tilelang==0.1.11` and `apache-tvm-ffi==0.1.11` (installed as dependencies)
 
 FlashSDA pins `tilelang==0.1.11`, the version that the tests ran with. Install FlashSDA into a fresh environment so that this pin does not change the TileLang version that other packages need.
 

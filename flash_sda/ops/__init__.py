@@ -20,13 +20,13 @@
 # (gc = chunk-local cumsum of g), into exp(gc_r) * exp(-gc_s) can overflow
 # when the decay has no lower bound.
 #
-# Kernel pipeline (all sm100 TileLang, chunk_size 64):
-#   fwd: gc = chunk_local_cumsum(g_act) -> pair_solve (A, Pg) -> fused_fwd (o)
+# Kernel pipeline (sm100 TileLang and Triton, chunk_size 64):
+#   fwd: gate_fwd (activation + cumsum) -> pair_solve (A, Pg) -> fused_fwd (o)
 #   bwd: prepare_h (per-chunk states) -> fused_bwd (state-path grads + seam
 #        + raw dM/dPg) -> pair_grad (pairwise grads FUSED with the state+pair
 #        assembly: emits final dq/dkn plus the fp32 [.., G] rowsum pieces
 #        dgc / c1 / dbeta_g -- see pair_grad.py header) -> small glue pass:
-#             dg_act  = revcumsum_chunk(dgc + seam) + (cumsum_chunk(c1) - c1)
+#             dg_act  = (revcumsum_chunk(dgc + seam) + cumsum_chunk(c1)) - c1
 #             dbeta   = sum(dwv (*) v) + sum_g dbeta_g,   dv = beta (*) dwv
 #        (all other dg terms of the scalar-decay kernel reduce to these
 #         output (*) input rowsums -- see fused_bwd.py header).
@@ -39,6 +39,7 @@ import tilelang
 
 from ..utils import l2norm_fwd, input_guard, check_cu_seqlens_cached
 from ..glue import chunk_local_cumsum, l2norm_bwd_triton
+from ..glue.gate import gate_bwd_scan, gate_fwd
 
 _ARCH = tilelang.contrib.nvcc.get_target_compute_version()
 if _ARCH != "10.0":
@@ -55,17 +56,6 @@ from .cp_context import (intra_card_cp_preprocess,  # noqa: E402
 # ---------------------------------------------------------------------------
 # compiled elementwise helpers
 # ---------------------------------------------------------------------------
-
-
-@torch.compile
-def _sda_act_compiled(g_raw, A_log, dt_bias):
-    """Gate activation (the beta folds moved into the kernels):
-    g_act = -exp(A_log)[h] * softplus(g_raw + dt_bias)[h, g]   (fp32)"""
-    H, G = g_raw.shape[2], g_raw.shape[3]
-    z = g_raw.float()
-    if dt_bias is not None:
-        z = z + dt_bias.reshape(H, G).float()
-    return -A_log.reshape(H, 1).float().exp() * F.softplus(z)
 
 
 @torch.compile
@@ -95,7 +85,7 @@ def _sda_act_bwd_compiled(g_raw, A_log, dt_bias, dg_act):
 
 
 def _ccs(x, chunk_size, cu_seqlens, reverse=False):
-    """chunk-local cumsum over [B, T, H, G] (triton kernel wants 3-D)."""
+    """Compute the chunk-local cumsum over [B, T, H, G] with the 3-D TileLang scan."""
     B, T, H, G = x.shape
     return chunk_local_cumsum(
         x.reshape(B, T, H * G).contiguous(), chunk_size=chunk_size,
@@ -108,10 +98,10 @@ def _ccs(x, chunk_size, cu_seqlens, reverse=False):
 # ---------------------------------------------------------------------------
 
 
-def chunk_sda_fwd(qn, kn, v, g_act, beta, scale, initial_state, cu_seqlens,
+def chunk_sda_fwd(qn, kn, v, gc, beta, scale, initial_state, cu_seqlens,
                    output_final_state, chunk_size=64):
-    """qn/kn l2-normalized, v raw, beta activated [B,T,H] (k.dtype or fp32), g_act
-    activated [B,T,H,G] fp32 (NOT cumsum'd).  beta folds happen in-kernel.
+    """qn/kn l2-normalized, v raw, beta activated [B,T,H] (k.dtype or fp32),
+    gc the chunk-local fp32 gate prefix sums. Beta folds happen in-kernel.
 
     At B=1 the state kernel is grid-starved (batch*H blocks walking chunks
     serially), so for long sequences the sequence is cut into chunk-aligned
@@ -119,8 +109,7 @@ def chunk_sda_fwd(qn, kn, v, g_act, beta, scale, initial_state, cu_seqlens,
     chunk-local and the cuts are chunk-aligned, so they are computed once on
     the real document layout and reused as-is.
 
-    Returns (gc, a, p, o, final_state)."""
-    gc = _ccs(g_act, chunk_size, cu_seqlens)
+    Returns (a, p, o, final_state)."""
     a, p = pair_solve_sda(qn, kn, beta, gc, scale=scale,
                            cu_seqlens=cu_seqlens)
 
@@ -138,7 +127,7 @@ def chunk_sda_fwd(qn, kn, v, g_act, beta, scale, initial_state, cu_seqlens,
         cp_seq_map=cp_seq_map,
         raw_cu_seqlens=raw_cu_seqlens if cp_h0 is not None else None,
     )
-    return gc, a, p, o, final_state
+    return a, p, o, final_state
 
 
 def chunk_sda_bwd(qn, kn, v, gc, beta, a, p, do, dht, scale,
@@ -256,17 +245,11 @@ def _sda_bwd_full(qn, kn, v, g_raw, beta, A_log, dt_bias, gc, a, p,
     dq_t, dkn, dwv, dg_seam, dgc, c1, dbg, dh0 = chunk_sda_bwd(
         qn, kn, v, gc, beta, a, p, do, dht, scale, initial_state,
         cu_seqlens, chunk_size)
-    # Assembly with tight lifetimes: every full-T operand is dropped the
-    # moment it is dead and the [.., G] fp32 pieces are combined in place.
+    # Release each full-sequence intermediate after its last use.
     dv, dbeta = _sda_bwd_small_compiled(v, beta, dwv, dbg)
     del dwv, dbg
-    dgc += dg_seam
-    del dg_seam
-    dg_act = _ccs(dgc, chunk_size, cu_seqlens, reverse=True)
-    del dgc
-    dg_act += _ccs(c1, chunk_size, cu_seqlens)
-    dg_act -= c1
-    del c1
+    dg_act = gate_bwd_scan(dgc, dg_seam, c1, cu_seqlens)
+    del dgc, dg_seam, c1
     dg_raw, dA_log, ddt_bias = _sda_act_bwd_compiled(
         g_raw, A_log, dt_bias, dg_act)
     del dg_act
@@ -284,22 +267,36 @@ def _sda_bwd_full(qn, kn, v, g_raw, beta, A_log, dt_bias, gc, a, p,
 # ---------------------------------------------------------------------------
 
 
+def _gate_params_for_backward(A_log, dt_bias, flatten):
+    # Keep the original reduction layouts. Different strides can make Dynamo
+    # fall back to eager reductions with a different FP32 summation order.
+    # Only the FLA adapter used flat parameters. Defer any copy to backward,
+    # preserving the grad metadata of the original differentiable reshape.
+    if flatten:
+        with torch.enable_grad():
+            A_log = A_log.flatten()
+            dt_bias = dt_bias.flatten()
+    return A_log, dt_bias
+
+
 class _ChunkSDAFn(torch.autograd.Function):
     @staticmethod
-    @input_guard
     @torch.amp.custom_fwd(device_type="cuda")
     def forward(ctx, q, k, v, g_raw, beta, A_log, dt_bias, scale,
-                initial_state, output_final_state, cu_seqlens, chunk_size):
-        # Reject a layout the kernels would answer with uninitialized memory,
-        # before anything is launched.
-        if cu_seqlens is not None:
-            check_cu_seqlens_cached(cu_seqlens, q.shape[1])
-        qn, q_rstd = l2norm_fwd(q)
-        kn, k_rstd = l2norm_fwd(k)
-        g_act = _sda_act_compiled(g_raw, A_log, dt_bias)
-        gc, a, p, o, final_state = chunk_sda_fwd(
-            qn, kn, v, g_act, beta, scale, initial_state, cu_seqlens,
-            output_final_state, chunk_size)
+                initial_state, output_final_state, cu_seqlens, chunk_size, flat_gate_grads):
+        # Unlike the other inputs, the gate parameters can be strided views.
+        with torch.cuda.device(q.device):
+            if cu_seqlens is not None:
+                check_cu_seqlens_cached(cu_seqlens, q.shape[1])
+            if initial_state is not None:
+                initial_state = initial_state.contiguous()
+            q, k, v, g_raw, beta = (t.contiguous() for t in (q, k, v, g_raw, beta))
+            qn, q_rstd = l2norm_fwd(q)
+            kn, k_rstd = l2norm_fwd(k)
+            gc = gate_fwd(g_raw, A_log, dt_bias, cu_seqlens)
+            a, p, o, final_state = chunk_sda_fwd(
+                qn, kn, v, gc, beta, scale, initial_state, cu_seqlens,
+                output_final_state, chunk_size)
         ctx.save_for_backward(qn, kn, q_rstd, k_rstd, v, g_raw, beta, A_log,
                               dt_bias, gc, a, p, initial_state,
                               cu_seqlens)
@@ -307,6 +304,7 @@ class _ChunkSDAFn(torch.autograd.Function):
         ctx.chunk_size = chunk_size
         ctx.has_h0 = initial_state is not None
         ctx.out_final = output_final_state
+        ctx.flat_gate_grads = flat_gate_grads
         return o.to(q.dtype), final_state
 
     @staticmethod
@@ -315,8 +313,10 @@ class _ChunkSDAFn(torch.autograd.Function):
     def backward(ctx, do, dht):
         (qn, kn, q_rstd, k_rstd, v, g_raw, beta, A_log, dt_bias, gc,
          a, p, initial_state, cu_seqlens) = ctx.saved_tensors
+        log, bias = _gate_params_for_backward(A_log, dt_bias, ctx.flat_gate_grads)
         dq, dk, dv, dg_raw, dbeta, dA_log, ddt_bias, dh0 = _sda_bwd_full(
-            qn, kn, v, g_raw, beta, A_log, dt_bias, gc, a, p,
+            qn, kn, v, g_raw, beta, log.contiguous(),
+            bias.contiguous() if bias is not None else None, gc, a, p,
             q_rstd, k_rstd, do,
             dht if ctx.out_final else None,
             ctx.scale,
@@ -328,7 +328,7 @@ class _ChunkSDAFn(torch.autograd.Function):
             dA_log.reshape(A_log.shape).to(A_log.dtype),
             ddt_bias.reshape(dt_bias.shape).to(dt_bias.dtype)
             if dt_bias is not None else None,
-            None, (dh0 if ctx.has_h0 else None), None, None, None,
+            None, (dh0 if ctx.has_h0 else None), None, None, None, None,
         )
 
 
@@ -348,6 +348,7 @@ def _sda_chunk_fwd_save_op(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, g: torch.Tensor,
     beta: torch.Tensor, A_log: torch.Tensor, dt_bias: torch.Tensor,
     scale: float, chunk_size: int, cu_seqlens: Optional[torch.Tensor],
+    *, flat_gate_grads: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
            torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Returns (o, qn, kn, q_rstd, k_rstd, gc, a, p)."""
@@ -358,14 +359,15 @@ def _sda_chunk_fwd_save_op(
     q, k, v, g, beta = (t.contiguous() for t in (q, k, v, g, beta))
     qn, q_rstd = l2norm_fwd(q)
     kn, k_rstd = l2norm_fwd(k)
-    g_act = _sda_act_compiled(g, A_log, dt_bias)
-    gc, a, p, o, _ = chunk_sda_fwd(
-        qn, kn, v, g_act, beta, scale, None, cu_seqlens, False, chunk_size)
+    gc = gate_fwd(g, A_log, dt_bias, cu_seqlens)
+    a, p, o, _ = chunk_sda_fwd(
+        qn, kn, v, gc, beta, scale, None, cu_seqlens, False, chunk_size)
     return o.to(q.dtype), qn, kn, q_rstd, k_rstd, gc, a, p
 
 
 @_sda_chunk_fwd_save_op.register_fake
-def _(q, k, v, g, beta, A_log, dt_bias, scale, chunk_size, cu_seqlens):
+def _(q, k, v, g, beta, A_log, dt_bias, scale, chunk_size, cu_seqlens,
+      *, flat_gate_grads=False):
     cf = torch.contiguous_format
     B, T, H, G = g.shape
     return (
@@ -417,7 +419,8 @@ def _(qn, kn, v, g, beta, A_log, dt_bias, q_rstd, k_rstd, gc, a, p,
     )
 
 
-def _sda_chunk_fwd_save_setup_context(ctx, inputs, output):
+def _sda_chunk_fwd_save_setup_context(ctx, inputs, keyword_only_inputs, output):
+    ctx.flat_gate_grads = keyword_only_inputs["flat_gate_grads"]
     (q, k, v, g, beta, A_log, dt_bias, scale, chunk_size, cu_seqlens) = inputs
     _o, qn, kn, q_rstd, k_rstd, gc, a, p = output
     ctx.set_materialize_grads(False)
@@ -431,10 +434,12 @@ def _sda_chunk_fwd_save_setup_context(ctx, inputs, output):
 def _sda_chunk_fwd_save_backward(ctx, do, *_unused_grads):
     (qn, kn, v, g, beta, A_log, dt_bias, q_rstd, k_rstd, gc, a,
      p) = ctx.saved_tensors
+    log, bias = _gate_params_for_backward(A_log, dt_bias, ctx.flat_gate_grads)
     dq, dk, dv, dg, dbeta, dA_log, ddt_bias = _sda_chunk_bwd_save_op(
-        qn, kn, v, g, beta, A_log, dt_bias, q_rstd, k_rstd, gc, a, p,
+        qn, kn, v, g, beta, log, bias, q_rstd, k_rstd, gc, a, p,
         do, ctx.scale, ctx.chunk_size, ctx.cu_seqlens)
-    return (dq, dk, dv, dg, dbeta, dA_log, ddt_bias, None, None, None)
+    return (dq, dk, dv, dg, dbeta, dA_log.view_as(A_log), ddt_bias.view_as(dt_bias),
+            None, None, None)
 
 
 _sda_chunk_fwd_save_op.register_autograd(
@@ -509,8 +514,9 @@ def chunk_sda(
             ``v`` is not 4-D, when ``Hg`` does not divide ``H``, when ``q``,
             ``k`` and ``v`` differ in dtype or are
             float32, when ``q`` and ``k`` differ in shape, when the width of
-            ``k`` or ``v`` is not 128, when ``g`` is not 4-D, when ``G`` is
-            not 1, 2, 4 or 8, when the dtype of ``beta`` is neither the dtype
+            ``k`` or ``v`` is not 128, when ``g`` is not 4-D or differs from
+            ``q`` in batch size or sequence length, when ``G`` is not 1, 2,
+            4 or 8, when the dtype of ``beta`` is neither the dtype
             of ``k`` nor float32, or when ``cu_seqlens`` is given with
             ``B != 1`` or fails the layout check described below.
 
@@ -527,8 +533,13 @@ def chunk_sda(
     it.  So the op checks it on the host before any kernel runs
     (``flash_sda.utils.check_cu_seqlens``) and raises ``ValueError``.
     """
-    # chunk_size reaches only the chunk-local cumsum and segmentation, and the
-    # kernels fix the chunk at 64, so any other value would give wrong results.
+    return _chunk_sda(q, k, v, g, beta, A_log, dt_bias, scale, initial_state,
+                      output_final_state, cu_seqlens, chunk_size, flat_gate_grads=False)
+
+
+def _chunk_sda(q, k, v, g, beta, A_log, dt_bias, scale, initial_state,
+               output_final_state, cu_seqlens, chunk_size, *, flat_gate_grads):
+    # The gate scans and the state kernels both use 64-token chunks.
     if chunk_size != 64:
         raise ValueError(f"chunk_size must be 64, got {chunk_size}")
     if q.dim() != 4 or k.dim() != 4 or v.dim() != 4:
@@ -561,6 +572,8 @@ def chunk_sda(
     if g.dim() != 4:
         raise ValueError(
             f"g must be [B, T, H, G], got shape {tuple(g.shape)}")
+    if g.shape[:2] != q.shape[:2]:
+        raise ValueError("g and q must have the same batch size and sequence length")
     # The kernel wrappers accept every G that divides 128 up to 64, but the
     # tests run only these values.
     if g.shape[-1] not in (1, 2, 4, 8):
@@ -569,23 +582,25 @@ def chunk_sda(
         raise ValueError(
             f"the dtype of beta must be {k.dtype} or {torch.float32}, "
             f"got {beta.dtype}")
-    if cu_seqlens is not None and q.shape[0] != 1:
-        raise ValueError(
-            f"batch size must be 1 when using cu_seqlens, got {q.shape[0]}")
-    # The values of cu_seqlens are checked where the op runs eagerly, at the top
-    # of the custom op and of _ChunkSDAFn.forward, before any kernel runs.
-    # Reading them here would not trace under torch.compile.
+    if cu_seqlens is not None:
+        if q.shape[0] != 1:
+            raise ValueError(
+                f"batch size must be 1 when using cu_seqlens, got {q.shape[0]}")
+        # Both paths save these offsets for backward. Check the values inside
+        # the custom op or autograd function to avoid a torch.compile graph break.
+        cu_seqlens = cu_seqlens.contiguous()
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
     if initial_state is None and not output_final_state:
         o, *_saved = _sda_chunk_fwd_save_op(
-            q, k, v, g, beta, A_log, dt_bias, scale, chunk_size, cu_seqlens)
+            q, k, v, g, beta, A_log, dt_bias, scale, chunk_size, cu_seqlens,
+            flat_gate_grads=flat_gate_grads)
         return o, None
 
     o, final_state = _ChunkSDAFn.apply(
         q, k, v, g, beta, A_log, dt_bias, scale,
-        initial_state, output_final_state, cu_seqlens, chunk_size)
+        initial_state, output_final_state, cu_seqlens, chunk_size, flat_gate_grads)
     return o, (final_state if output_final_state else None)
 
 
@@ -615,8 +630,9 @@ def chunk_sda_fla(
     shapes and dtypes.
 
     - ``g`` (``[B, T, H, G]``) and ``dt_bias`` stay at group resolution and are
-      not broadcast to channels.  The adapter flattens ``A_log`` and
-      ``dt_bias``, so ``dt_bias`` can have any shape with ``H * G`` elements.
+      not broadcast to channels.  The gate kernel reads ``A_log`` and
+      ``dt_bias`` in logical row-major order, so ``dt_bias`` can have any
+      shape with ``H * G`` elements.
     - ``beta`` must already be activated.
     - ``use_qk_l2norm_in_kernel`` and ``use_gate_in_kernel`` must be ``True``
       (default), ``safe_gate`` must be ``False`` (default) and ``lower_bound``
@@ -652,8 +668,5 @@ def chunk_sda_fla(
         raise ValueError(
             "safe_gate and lower_bound are not supported "
             f"(got safe_gate={safe_gate}, lower_bound={lower_bound})")
-    return chunk_sda(
-        q, k, v, g, beta, A_log.reshape(-1), dt_bias.reshape(-1),
-        scale=scale, initial_state=initial_state,
-        output_final_state=output_final_state,
-        cu_seqlens=cu_seqlens, chunk_size=chunk_size)
+    return _chunk_sda(q, k, v, g, beta, A_log, dt_bias, scale, initial_state,
+                      output_final_state, cu_seqlens, chunk_size, flat_gate_grads=True)

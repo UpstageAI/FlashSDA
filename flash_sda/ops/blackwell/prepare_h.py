@@ -17,8 +17,8 @@
 # kb / wv tensors).
 # CONSUMER_Y pre-scales k (R) and kb (beta*E) in shared memory at stage 0, so
 # unlike the scalar-decay kernel Y needs NO per-token decay scaling at all;
-# the seam becomes a per-row-group scale.  The gemm-warp's X gemm moves after
-# the bar_1 wait (it must see the scaled k).
+# the seam becomes a per-row-group scale. X waits for x_ready once k is
+# scaled. Only U needs bar_1 because it also reads the state.
 # Intra-card context parallelism (CP), which the README calls segmentation,
 # builds its boundary operators with the transition_operator mode of this
 # kernel.
@@ -190,6 +190,7 @@ def tilelang_sda_prepare_h(
             data_is_ready = T.alloc_barrier(arrive_count=[64] * num_stages)
             data_is_free = T.alloc_barrier(arrive_count=[384] * num_stages)
             kb_is_ready = T.alloc_barrier(arrive_count=32)
+            x_ready = T.alloc_barrier(arrive_count=128)
 
             bar_0 = T.alloc_barrier(arrive_count=448)
             bar_1 = T.alloc_barrier(arrive_count=256)
@@ -199,10 +200,10 @@ def tilelang_sda_prepare_h(
 
             tx = T.get_thread_binding()
 
-            PRODUCER_NREG = 24
+            PRODUCER_NREG = 40
             CONSUMER_S_NREG = 168
             CONSUMER_X_NREG = 160
-            CONSUMER_Y_NREG = 160
+            CONSUMER_Y_NREG = 144
 
             if tx < 128:
                 T.set_max_nreg(CONSUMER_S_NREG, 1)
@@ -341,10 +342,6 @@ def tilelang_sda_prepare_h(
                     T.barrier_wait(
                         data_is_ready[i_s % num_stages], (i_s // num_stages + 0) % 2
                     )
-                    T.barrier_arrive(bar_0)
-
-                    # [STAGE = i_s % num_stages] 0
-                    T.barrier_wait(bar_0, i_s % 2)
                     # E = exp(gc), R = exp(gc_last - gc)   [C, G]
                     for j_s, j_g in T.Parallel(block_S, G):
                         g_exp_shared[j_s, j_g] = T.exp2(
@@ -367,6 +364,7 @@ def tilelang_sda_prepare_h(
                             k_shared[i_s % num_stages, j_s, j_k]
                             * g_rev_exp_shared[j_s, j_k // GW]
                         )
+                    T.barrier_arrive(x_ready)
                     T.barrier_wait(kb_is_ready, i_s % 2)
                     for j_s, j_k in T.Parallel(block_S, DK):
                         kb_shared[j_s, j_k] = (
@@ -374,6 +372,9 @@ def tilelang_sda_prepare_h(
                             * (beta_shared[i_s % num_stages, j_s]
                                * g_exp_shared[j_s, j_k // GW])
                         )
+                    # Prepare next operands while S finishes the current chunk.
+                    T.barrier_arrive(bar_0)
+                    T.barrier_wait(bar_0, i_s % 2)
                     T.barrier_arrive(bar_1)
 
                     # [STAGE = i_s % num_stages] 1
@@ -392,6 +393,8 @@ def tilelang_sda_prepare_h(
                     T.copy(y_fragment, y_shared)
                     T.barrier_arrive(bar_2)
 
+                    # S has consumed EL before the next E/R overwrite.
+                    T.barrier_wait(bar_2, i_s % 2)
                     T.barrier_arrive(data_is_free[i_s % num_stages])
 
             else:
@@ -401,10 +404,8 @@ def tilelang_sda_prepare_h(
                     for i_s in T.serial(num_iters):
                         T.barrier_arrive(bar_0)
 
-                        # X and U both consume operands scaled by CONSUMER_Y at
-                        # stage 0, so both gemms wait bar_1 (Y arrives bar_1
-                        # after scaling).
-                        T.barrier_wait(bar_1, i_s % 2)
+                        # X needs only A and scaled k; U also needs state.
+                        T.barrier_wait(x_ready, i_s % 2)
                         # X = A^T @ Kr
                         T.tcgen05_gemm(
                             a_shared[i_s % num_stages, :, :],
@@ -415,6 +416,7 @@ def tilelang_sda_prepare_h(
                             mbar=tcbar_0,
                             use_2cta=False,
                         )
+                        T.barrier_wait(bar_1, i_s % 2)
                         # U = KBg @ S   (erase read through the gated key)
                         T.tcgen05_gemm(
                             kb_shared,

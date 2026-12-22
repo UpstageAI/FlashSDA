@@ -150,6 +150,15 @@ def test_gate_that_is_not_4d_raises():
         flash_sda.chunk_sda(*args)
 
 
+@pytest.mark.parametrize("batch,tokens", [(2, T), (1, T - 1)])
+def test_packed_gate_must_match_query_batch_and_length(batch, tokens):
+    args = list(make())
+    args[3] = torch.zeros(batch, tokens, H, G, dtype=torch.bfloat16, device=DEVICE)
+    cu = torch.tensor([0, T], device=DEVICE)
+    with pytest.raises(ValueError, match="batch size and sequence length"):
+        flash_sda.chunk_sda(*args, cu_seqlens=cu)
+
+
 def test_beta_of_another_dtype_raises():
     args = list(make())
     args[4] = args[4].to(torch.float16)

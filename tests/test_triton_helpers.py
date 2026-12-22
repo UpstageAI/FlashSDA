@@ -21,6 +21,20 @@ DEV, BF = "cuda", torch.bfloat16
 D = 128
 
 
+@pytest.mark.parametrize("batch", [65535, 65536])
+def test_gate_scans_at_grid_z_limit(batch):
+    """With one token per sequence, each scan must return its own row."""
+    from flash_sda.glue.gate import gate_bwd_scan, gate_fwd
+
+    rows = torch.arange(batch, device=DEV, dtype=torch.float32).view(batch, 1, 1, 1)
+    # Above the softplus threshold the activation is exactly -g when A_log=0.
+    g = rows + 21
+    gc = gate_fwd(g, torch.zeros(1, device=DEV), None, None)
+    assert torch.equal(gc, -g)
+    seam = torch.ones_like(rows)
+    assert torch.equal(gate_bwd_scan(rows, seam, g, None), rows + 1)
+
+
 def test_triton_helpers_index_past_2_31():
     """B * T * H * D past 2^31: the q/k l2norm backward and the varlen tail
     zeroing must address their operands with int64 offsets.  Their last rows
