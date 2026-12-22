@@ -44,7 +44,7 @@ head 차원, `G`, chunk size에 다른 값을 주면 `ValueError`가 납니다. 
 
 - compute capability 10.0(SM100)의 NVIDIA GPU가 필요합니다(예: B200). compute capability가 다른 GPU(10.3인 SM103 포함)나 GPU가 없는 머신에서는 `import flash_sda`가 오류를 냅니다.
 - `nvcc`가 들어 있는 CUDA toolkit이 필요합니다. TileLang은 커널을 컴파일할 때 이 toolkit의 `nvcc`를 씁니다. `CUDA_HOME`이나 `CUDA_PATH`가 설정돼 있으면 TileLang은 그 toolkit을 씁니다. 설정돼 있지 않으면 `PATH`부터 `nvcc`를 찾습니다. CUDA 13.2에서 테스트했습니다.
-- `triton>=3.0`, `tilelang==0.1.11`, `apache-tvm-ffi==0.1.11` (의존성으로 함께 설치됩니다)
+- `triton>=3.3`, `tilelang==0.1.11`, `apache-tvm-ffi==0.1.11` (의존성으로 함께 설치됩니다)
 
 FlashSDA는 테스트에 쓴 버전인 `tilelang==0.1.11`을 고정합니다. 다른 패키지가 쓰는 TileLang 버전이 바뀌지 않도록 FlashSDA를 새 환경에 설치하십시오.
 

@@ -202,7 +202,6 @@ def tilelang_fused_chunk_sda_fwd(
                 dtype=qkva_dtype,
             )
             vd_shared = T.alloc_shared((block_S, block_DV), dtype=qkva_dtype)
-            vn_shared = T.alloc_shared((block_S, block_DV), dtype=qkva_dtype)
             g_exp_shared = T.alloc_shared(
                 (block_S, G), dtype=accum_dtype, scope="shared"
             )
@@ -260,7 +259,7 @@ def tilelang_fused_chunk_sda_fwd(
             bar_o = T.alloc_barrier(arrive_count=128)
             bar_0 = T.alloc_barrier(arrive_count=448)
             bar_1 = T.alloc_barrier(arrive_count=256)
-            bar_3 = T.alloc_barrier(arrive_count=256)
+            bar_3 = T.alloc_barrier(arrive_count=128)
             bar_4 = T.alloc_barrier(arrive_count=256)
             bar_5 = T.alloc_barrier(arrive_count=288)
 
@@ -397,10 +396,6 @@ def tilelang_fused_chunk_sda_fwd(
                 for i_s in T.serial(num_iters):
                     # [STAGE 0]
                     T.barrier_wait(data_is_ready[i_s % 2], (i_s // 2 + 0) % 2)
-                    T.barrier_arrive(bar_0)
-
-                    # [STAGE 0] 0
-                    T.barrier_wait(bar_0, i_s % 2)
                     # Precompute E = exp(gc), R = exp(gc_last - gc)  [C, G]
                     for j_s, j_g in T.Parallel(block_S, G):
                         g_exp_shared[j_s, j_g] = T.exp2(
@@ -449,6 +444,10 @@ def tilelang_fused_chunk_sda_fwd(
                             * (beta_shared[i_s % 2, j_s]
                                * g_exp_shared[j_s, j_k // GW])
                         )
+                    # The previous bar_5 protects S's last E/R read, so scaling
+                    # can overlap the state update before we join S at bar_0.
+                    T.barrier_arrive(bar_0)
+                    T.barrier_wait(bar_0, i_s % 2)
                     T.barrier_arrive(kb_scaled)
                     T.barrier_arrive(bar_1)
 
@@ -476,9 +475,8 @@ def tilelang_fused_chunk_sda_fwd(
                     T.barrier_arrive(bar_4)
 
                     # [STAGE 0] 4
-                    # V' = Vd (the R scale lives in the k operand now)
-                    # S2[1] V'
-                    T.copy(v_fragment, vn_shared)
+                    # The state and output GEMMs share Vd. Both finish reading it
+                    # before the next bar_0 permits reuse.
                     T.barrier_arrive(bar_5)
 
                     T.barrier_wait(bar_5, i_s % 2)
@@ -501,7 +499,6 @@ def tilelang_fused_chunk_sda_fwd(
 
                     # [STAGE 0] 2
                     T.barrier_wait(tcbar_2, i_s % 2)
-                    T.barrier_arrive(bar_3)
 
                     # [STAGE 0] 3
                     # (no o_tmem output scaling: scale*E lives in the q operand and
@@ -565,6 +562,70 @@ def tilelang_fused_chunk_sda_fwd(
                             use_2cta=False,
                         )
 
+                        # The next chunk depends on S, not O. Issue the state update first.
+                        T.barrier_wait(bar_5, i_s % 2)
+                        # S += Kr^T @ V'   (R pre-folded into k by CONSUMER_V)
+                        if block_DV == 128:
+                            if state_v_first:
+                                T.tcgen05_gemm(
+                                    vd_shared[:, :64],
+                                    k_shared[i_s % 2, :, :],
+                                    h_tmem_L,
+                                    transpose_A=True,
+                                    clear_accum=False,
+                                    mbar=tcbar_5a,
+                                    use_2cta=False,
+                                )
+                                T.tcgen05_gemm(
+                                    vd_shared[:, 64:],
+                                    k_shared[i_s % 2, :, :],
+                                    h_tmem_R,
+                                    transpose_A=True,
+                                    clear_accum=False,
+                                    mbar=tcbar_5b,
+                                    use_2cta=False,
+                                )
+                            else:
+                                T.tcgen05_gemm(
+                                    k_shared[i_s % 2, :, :],
+                                    vd_shared[:, :64],
+                                    h_tmem_L,
+                                    transpose_A=True,
+                                    clear_accum=False,
+                                    mbar=tcbar_5a,
+                                    use_2cta=False,
+                                )
+                                T.tcgen05_gemm(
+                                    k_shared[i_s % 2, :, :],
+                                    vd_shared[:, 64:],
+                                    h_tmem_R,
+                                    transpose_A=True,
+                                    clear_accum=False,
+                                    mbar=tcbar_5b,
+                                    use_2cta=False,
+                                )
+                        else:
+                            if state_v_first:
+                                T.tcgen05_gemm(
+                                    vd_shared,
+                                    k_shared[i_s % 2, :, :],
+                                    h_tmem,
+                                    transpose_A=True,
+                                    clear_accum=False,
+                                    mbar=tcbar_5,
+                                    use_2cta=False,
+                                )
+                            else:
+                                T.tcgen05_gemm(
+                                    k_shared[i_s % 2, :, :],
+                                    vd_shared,
+                                    h_tmem,
+                                    transpose_A=True,
+                                    clear_accum=False,
+                                    mbar=tcbar_5,
+                                    use_2cta=False,
+                                )
+
                         T.barrier_wait(bar_4, i_s % 2)
                         # O += Pg @ Vd (wait tcbar_2: the O = Qg @ S gemm must
                         # have completed before accumulating into o_tmem, since
@@ -579,69 +640,6 @@ def tilelang_fused_chunk_sda_fwd(
                             mbar=tcbar_4,
                             use_2cta=False,
                         )
-
-                        T.barrier_wait(bar_5, i_s % 2)
-                        # S += Kr^T @ V'   (R pre-folded into k by CONSUMER_V)
-                        if block_DV == 128:
-                            if state_v_first:
-                                T.tcgen05_gemm(
-                                    vn_shared[:, :64],
-                                    k_shared[i_s % 2, :, :],
-                                    h_tmem_L,
-                                    transpose_A=True,
-                                    clear_accum=False,
-                                    mbar=tcbar_5a,
-                                    use_2cta=False,
-                                )
-                                T.tcgen05_gemm(
-                                    vn_shared[:, 64:],
-                                    k_shared[i_s % 2, :, :],
-                                    h_tmem_R,
-                                    transpose_A=True,
-                                    clear_accum=False,
-                                    mbar=tcbar_5b,
-                                    use_2cta=False,
-                                )
-                            else:
-                                T.tcgen05_gemm(
-                                    k_shared[i_s % 2, :, :],
-                                    vn_shared[:, :64],
-                                    h_tmem_L,
-                                    transpose_A=True,
-                                    clear_accum=False,
-                                    mbar=tcbar_5a,
-                                    use_2cta=False,
-                                )
-                                T.tcgen05_gemm(
-                                    k_shared[i_s % 2, :, :],
-                                    vn_shared[:, 64:],
-                                    h_tmem_R,
-                                    transpose_A=True,
-                                    clear_accum=False,
-                                    mbar=tcbar_5b,
-                                    use_2cta=False,
-                                )
-                        else:
-                            if state_v_first:
-                                T.tcgen05_gemm(
-                                    vn_shared,
-                                    k_shared[i_s % 2, :, :],
-                                    h_tmem,
-                                    transpose_A=True,
-                                    clear_accum=False,
-                                    mbar=tcbar_5,
-                                    use_2cta=False,
-                                )
-                            else:
-                                T.tcgen05_gemm(
-                                    k_shared[i_s % 2, :, :],
-                                    vn_shared,
-                                    h_tmem,
-                                    transpose_A=True,
-                                    clear_accum=False,
-                                    mbar=tcbar_5,
-                                    use_2cta=False,
-                                )
 
                 elif tx < 384 + 64:
                     for i_s in T.serial(num_unmasked_iters):

@@ -121,9 +121,19 @@ def tilelang_pair_grad_sda(
         dqss = T.alloc_shared((block_S, GW), dtype=qkva_dtype)
         dkss = T.alloc_shared((block_S, GW), dtype=qkva_dtype)
         dkbss = T.alloc_shared((block_S, GW), dtype=qkva_dtype)
+        # Match the MMA operand swizzle for state loads and bulk output staging.
+        T.annotate_layout({
+            dqss: tilelang.layout.make_swizzled_layout(dqss),
+            dkss: tilelang.layout.make_swizzled_layout(dkss),
+            dkbss: tilelang.layout.make_swizzled_layout(dkbss),
+        })
         beta_shared = T.alloc_shared((block_S,), dtype=accum_dtype,
                                      scope="shared")
         g_shared = T.alloc_shared((block_S,), dtype=accum_dtype, scope="shared")
+        # Decay lanes read four adjacent columns: transpose their bank indices.
+        T.annotate_layout({
+            g_shared: T.Layout((block_S,), lambda i: (i % 4) * (block_S // 4) + i // 4),
+        })
         # dm/dp are overwritten IN PLACE by the group-decayed operands
         # X = Gam_strict (*) dM and Z = scale * Gam_incl (*) dPg (elementwise,
         # same [r,t] slot): -16KB shared -> ~7 blocks/SM instead of 4 on the
@@ -131,10 +141,28 @@ def tilelang_pair_grad_sda(
         x_shared = T.alloc_shared((block_S, block_S), dtype=qkva_dtype)
         z_shared = T.alloc_shared((block_S, block_S), dtype=qkva_dtype)
         gam_local = T.alloc_local((1,), dtype=accum_dtype)
+        x_decay = T.alloc_fragment((8, block_S), dtype=accum_dtype)
+        z_decay = T.alloc_fragment((8, block_S), dtype=accum_dtype)
+        T.annotate_layout({
+            x_decay: T.Fragment(
+                (8, block_S),
+                forward_thread_fn=lambda i, j: (i * block_S + j) // 4,
+                forward_index_fn=lambda i, j: j % 4,
+            ),
+            z_decay: T.Fragment(
+                (8, block_S),
+                forward_thread_fn=lambda i, j: (i * block_S + j) // 4,
+                forward_index_fn=lambda i, j: j % 4,
+            ),
+        })
 
         dq_fragment = T.alloc_fragment((block_S, GW), dtype=accum_dtype)
         dk_fragment = T.alloc_fragment((block_S, GW), dtype=accum_dtype)
         dkb_fragment = T.alloc_fragment((block_S, GW), dtype=accum_dtype)
+        k_fragment = T.alloc_fragment((block_S, GW), dtype=qkva_dtype)
+        q_fragment = T.alloc_fragment((block_S, GW), dtype=qkva_dtype)
+        kb_fragment = T.alloc_fragment((block_S, GW), dtype=qkva_dtype)
+        dks_fragment = T.alloc_fragment((block_S, GW), dtype=qkva_dtype)
 
         prod_fragment = T.alloc_fragment((block_S, GW), dtype=accum_dtype)
         red_fragment = T.alloc_fragment((block_S), dtype=accum_dtype)
@@ -155,11 +183,6 @@ def tilelang_pair_grad_sda(
                 q[bb, left:right, bhg, gi * GW:(gi + 1) * GW], qs)
             T.async_copy(
                 k[bb, left:right, bhg, gi * GW:(gi + 1) * GW], ks)
-            for j_s, j_w in T.Parallel(block_S, GW):
-                kbs[j_s, j_w] = (
-                    k[bb, left + j_s, bhg, gi * GW + j_w]
-                    * beta[bb, left + j_s, bh]
-                )
             T.async_copy(
                 dq_s[bb, left:right, bh, gi * GW:(gi + 1) * GW], dqss)
             T.async_copy(
@@ -177,14 +200,6 @@ def tilelang_pair_grad_sda(
                     ks[j_s, j_w] = k[bb, left + j_s, bhg, gi * GW + j_w]
                 else:
                     ks[j_s, j_w] = 0
-            for j_s, j_w in T.Parallel(block_S, GW):
-                if left + j_s < seq_end_idx:
-                    kbs[j_s, j_w] = (
-                        k[bb, left + j_s, bhg, gi * GW + j_w]
-                        * beta[bb, left + j_s, bh]
-                    )
-                else:
-                    kbs[j_s, j_w] = 0
             for j_s, j_w in T.Parallel(block_S, GW):
                 if left + j_s < seq_end_idx:
                     dqss[j_s, j_w] = dq_s[bb, left + j_s, bh, gi * GW + j_w]
@@ -224,23 +239,31 @@ def tilelang_pair_grad_sda(
             T.ptx_wait_group(0)
         T.sync_threads()
 
+        # Reuse the staged raw k after its async copy has completed.
+        for j_s, j_w in T.Parallel(block_S, GW):
+            kbs[j_s, j_w] = ks[j_s, j_w] * beta_shared[j_s]
+
         # X = Gam_strict (*) dM, Z = scale * Gam_incl (*) dPg -- IN PLACE on
         # the staged dm/dp (one exp2 per pair, held in a per-iteration local
         # instead of a persistent [S, S] fragment: ~128 fewer regs/thread)
-        for j_s, j_t in T.Parallel(block_S, block_S):
-            gam_local[0] = T.if_then_else(
-                j_s >= j_t,
-                T.exp2((g_shared[j_s] - g_shared[j_t]) * LOG2E),
-                0.0,
-            )
-            x_shared[j_s, j_t] = T.if_then_else(
-                j_s > j_t,
-                x_shared[j_s, j_t] * gam_local[0],
-                0.0,
-            )
-            z_shared[j_s, j_t] = (
-                scale * z_shared[j_s, j_t] * gam_local[0]
-            )
+        # Separate packed shared transfers from lane-dependent masking.
+        # Eight rows bound register lifetime while retaining packed accesses.
+        for r in T.serial(block_S // 8):
+            T.copy(x_shared[r * 8:(r + 1) * 8, :], x_decay)
+            T.copy(z_shared[r * 8:(r + 1) * 8, :], z_decay)
+            for i, j_t in T.Parallel(8, block_S):
+                j_s = r * 8 + i
+                gam_local[0] = T.if_then_else(
+                    j_s >= j_t,
+                    T.exp2((g_shared[j_s] - g_shared[j_t]) * LOG2E),
+                    0.0,
+                )
+                x_decay[i, j_t] = T.if_then_else(
+                    j_s > j_t, x_decay[i, j_t] * gam_local[0], 0.0,
+                )
+                z_decay[i, j_t] = scale * z_decay[i, j_t] * gam_local[0]
+            T.copy(x_decay, x_shared[r * 8:(r + 1) * 8, :])
+            T.copy(z_decay, z_shared[r * 8:(r + 1) * 8, :])
         T.sync_threads()
 
         # dkb_p^g = X @ kw^g
@@ -259,6 +282,11 @@ def tilelang_pair_grad_sda(
 
         # totals in fp32: dq_t = dq_s + dq_p, dkb_t = dkb_s + dkb_p
         # (dk_fragment stays PAIR-only until the dgc reduce below)
+        # Keep bf16 operands packed; c1 must round its product before reduction.
+        T.copy(ks, k_fragment)
+        T.copy(qs, q_fragment)
+        T.copy(kbs, kb_fragment)
+        T.copy(dkss, dks_fragment)
         for j_s, j_w in T.Parallel(block_S, GW):
             dq_fragment[j_s, j_w] += dqss[j_s, j_w]
             dkb_fragment[j_s, j_w] += dkbss[j_s, j_w]
@@ -268,38 +296,51 @@ def tilelang_pair_grad_sda(
         # rowsums; fp32 accumulators keep the deep-decay cancellation exact)
         for j_s, j_w in T.Parallel(block_S, GW):
             prod_fragment[j_s, j_w] = (
-                kbs[j_s, j_w] * dkb_fragment[j_s, j_w]
-                + qs[j_s, j_w] * dq_fragment[j_s, j_w]
-                - ks[j_s, j_w] * dk_fragment[j_s, j_w]
+                kb_fragment[j_s, j_w] * dkb_fragment[j_s, j_w]
+                + q_fragment[j_s, j_w] * dq_fragment[j_s, j_w]
+                - k_fragment[j_s, j_w] * dk_fragment[j_s, j_w]
             )
-        T.reduce_sum(prod_fragment, red_fragment, dim=1, clear=True)
+        # Four rows/thread have disjoint workspace slots; share their barriers.
+        T.reduce_sum(prod_fragment, red_fragment, dim=1, clear=True,
+                     batch=4 if GW == 16 else 1)
         T.copy(red_fragment, dgc_shared)
 
         # c1[:, g] = sum_w (kw (*) dk_state)
         for j_s, j_w in T.Parallel(block_S, GW):
-            prod_fragment[j_s, j_w] = ks[j_s, j_w] * dkss[j_s, j_w]
-        T.reduce_sum(prod_fragment, red_fragment, dim=1, clear=True)
+            prod_fragment[j_s, j_w] = k_fragment[j_s, j_w] * dks_fragment[j_s, j_w]
+        T.reduce_sum(prod_fragment, red_fragment, dim=1, clear=True,
+                     batch=4 if GW == 16 else 1)
         T.copy(red_fragment, c1_shared)
 
         # dbeta_g[:, g] = sum_w (kn (*) dkb_t)
         for j_s, j_w in T.Parallel(block_S, GW):
-            prod_fragment[j_s, j_w] = ks[j_s, j_w] * dkb_fragment[j_s, j_w]
-        T.reduce_sum(prod_fragment, red_fragment, dim=1, clear=True)
+            prod_fragment[j_s, j_w] = k_fragment[j_s, j_w] * dkb_fragment[j_s, j_w]
+        T.reduce_sum(prod_fragment, red_fragment, dim=1, clear=True,
+                     batch=4 if GW == 16 else 1)
         T.copy(red_fragment, dbg_shared)
 
         # dkn = dk_s + dkw_p + beta (*) dkb_t
         for j_s, j_w in T.Parallel(block_S, GW):
             dk_fragment[j_s, j_w] += (
-                dkss[j_s, j_w] + beta_shared[j_s] * dkb_fragment[j_s, j_w]
+                dks_fragment[j_s, j_w] + beta_shared[j_s] * dkb_fragment[j_s, j_w]
             )
         T.sync_threads()
 
-        for j_s, j_w in T.Parallel(block_S, GW):
-            if left + j_s < seq_end_idx:
-                dq[bb, left + j_s, bh, gi * GW + j_w] = dq_fragment[j_s, j_w]
-        for j_s, j_w in T.Parallel(block_S, GW):
-            if left + j_s < seq_end_idx:
-                dk[bb, left + j_s, bh, gi * GW + j_w] = dk_fragment[j_s, j_w]
+        if right <= seq_end_idx:
+            # State operands are dead; reuse their shared tiles for bulk stores.
+            T.copy(dq_fragment, dqss)
+            T.copy(dk_fragment, dkss)
+            T.copy(dqss, dq[bb, left:right, bh, gi * GW:(gi + 1) * GW],
+                   disable_tma=True)
+            T.copy(dkss, dk[bb, left:right, bh, gi * GW:(gi + 1) * GW],
+                   disable_tma=True)
+        else:
+            for j_s, j_w in T.Parallel(block_S, GW):
+                if left + j_s < seq_end_idx:
+                    dq[bb, left + j_s, bh, gi * GW + j_w] = dq_fragment[j_s, j_w]
+            for j_s, j_w in T.Parallel(block_S, GW):
+                if left + j_s < seq_end_idx:
+                    dk[bb, left + j_s, bh, gi * GW + j_w] = dk_fragment[j_s, j_w]
         for j_s in T.Parallel(block_S):
             if left + j_s < seq_end_idx:
                 dgc[bb, left + j_s, bh, gi] = dgc_shared[j_s]

@@ -213,6 +213,19 @@ def test_cp_backward_matches_sequential(decay_scale):
         assert rel(b, a) < 2e-2, f"{name} grad {rel(b, a):.3e}"
 
 
+def test_batched_backward_preserves_fp32_state_gradient(monkeypatch):
+    # With no decay or writes, the terminal gradient must pass through
+    # unchanged. Rounding at an extra segment boundary loses the low bit.
+    monkeypatch.setenv("FLASHSDA_CP", "1")
+    q, k, v, g, beta, a, bias = make(2, 4096, 4, 128, 8, 1.0)
+    h0 = torch.zeros(2, 4, 128, 128, device=q.device, requires_grad=True)
+    o, ht = chunk_sda(q, k, v, g.fill_(-200), beta.zero_(), a, bias,
+                      initial_state=h0, output_final_state=True)
+    dht = torch.full_like(ht, 1 + 2**-10)
+    dh0, = torch.autograd.grad((o, ht), h0, (torch.zeros_like(o), dht))
+    assert torch.equal(dh0, dht)
+
+
 def test_cp_backward_carries_the_state_gradient():
     """With initial_state and dht live, dh0 has to travel the whole sequence.
 

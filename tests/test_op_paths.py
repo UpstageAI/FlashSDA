@@ -6,6 +6,7 @@ gradients, and the public names.
 """
 
 
+import pytest
 import torch
 
 import flash_sda
@@ -36,6 +37,73 @@ def grads(fn, leaves, A_log, dt_bias, do, **kw):
     o, _ = fn(*leaves, A_log, dt_bias, **kw)
     o.backward(do)
     return o.detach(), [t.grad for t in leaves]
+
+
+@pytest.mark.parametrize("fn,stateful", [
+    (chunk_sda, False), (chunk_sda, True), (chunk_sda_fla, False),
+])
+def test_strided_gate_parameters_match_logical_values(fn, stateful):
+    # Include a nonzero storage offset, stride zero, and a head layout that
+    # cannot be flattened with view(). Use a partial second chunk.
+    leaves, _, _, do = make(2, 65, 4, 8, seed=7)
+    for x in leaves:
+        x.requires_grad_()
+    a = torch.linspace(-3, 0, 8, device=DEV)
+    bias = torch.linspace(-2, 1, 32, device=DEV).view(8, 4).t()
+
+    def run(log, bias):
+        inputs = (*leaves, log.requires_grad_(), bias.requires_grad_())
+        o, _ = fn(*inputs, output_final_state=stateful)
+        return o, torch.autograd.grad(o, inputs, do)
+
+    for log in (a[1::2], a[:1].expand(4), a[:4].view(2, 2).t()):
+        expected, expected_grads = run(log.contiguous(), bias.contiguous())
+        actual, actual_grads = run(log, bias)
+        assert torch.equal(actual, expected)
+        for got, want in zip(actual_grads, expected_grads):
+            torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+
+def test_stateful_gate_reads_negative_views():
+    # The imaginary part of a conjugate view has the opposite sign in storage.
+    leaves, a, bias, do = make(1, 65, 4, 8, seed=13)
+    bias = torch.linspace(-1, 1, bias.numel(), device=DEV)
+    log_view = torch.complex(torch.zeros_like(a), -a).conj().imag
+    bias_view = torch.complex(torch.zeros_like(bias), -bias).conj().imag
+    expected, ref_grads = grads(chunk_sda, leaves, a, bias, do, output_final_state=True)
+    actual, got_grads = grads(chunk_sda, leaves, log_view, bias_view, do,
+                              output_final_state=True)
+    assert torch.equal(actual, expected)
+    for got, want in zip(got_grads, ref_grads, strict=True):
+        assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("final", [False, True])
+def test_strided_cu_seqlens_matches_contiguous(dtype, final):
+    # One single-token document and one that crosses a chunk boundary.
+    offsets = torch.tensor([-1, 0, -1, 1, -1, 66], device=DEV, dtype=dtype)[1::2]
+    leaves, a, bias, do = make(1, 66, 4, 8, seed=11)
+    inputs = [t.requires_grad_() for t in (*leaves, a, bias)]
+
+    def run(cu):
+        o, ht = chunk_sda(*inputs, cu_seqlens=cu, output_final_state=final)
+        outputs = (o, ht) if final else (o,)
+        grads = (do, torch.ones_like(ht)) if final else (do,)
+        return outputs + torch.autograd.grad(outputs, inputs, grads)
+
+    expected = run(offsets.contiguous())
+    actual = run(offsets)
+    for got, want in zip(actual, expected, strict=True):
+        assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("final", [False, True])
+def test_strided_cu_seqlens_rejects_empty_document(final):
+    offsets = torch.tensor([0, 1, 32, 33, 32, 34, 64], device=DEV)[::2]
+    leaves, a, bias, _ = make(1, 64, 4, 8)
+    with pytest.raises(ValueError, match="repeats 32"):
+        chunk_sda(*leaves, a, bias, cu_seqlens=offsets, output_final_state=final)
 
 
 def test_state_path_differentiates_beta():
